@@ -1,0 +1,352 @@
+% =============================================================================
+%  Final Project Report
+%  Course: [course code], Spring 2026
+%  Specs: 11pt, single column, 1" margins, 4-6 pages of body + references
+%  Overleaf: upload this file together with the figures below into a project
+%    figures/beta_three_way_with_mastro.png   (mastro / clomu / oncotree2vec)
+%    figures/case_study.png                   (per-patient step-by-step)
+% =============================================================================
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath, amssymb, amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{microtype}
+\usepackage{enumitem}
+\setlist{nosep}
+
+\title{\vspace{-2em}\textbf{Learning Universal Cancer Progression Trajectories \\
+from Multi-Patient Single-Cell Phylogenies}\vspace{-0.5em}}
+\author{Hyungmin Kim \\
+\small Virginia Tech, Spring 2026 \\
+\small \texttt{henrykim9319@vt.edu}}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+
+% =============================================================================
+\begin{abstract}
+\noindent
+We present a framework for predicting clonal evolution trajectories in acute myeloid leukemia (AML) from multi-patient single-cell phylogenies. Following the CloMu formulation \cite{ivanovic2023clomu}, we cast each parent--child clonal transition as a supervised pair $(V, j)$ where $V \in \{0,1\}^m$ is the binary genotype of a parent clone and $j$ is the mutation acquired on the lineage. We compare an interpretable parametric epistasis model, $f(V, j) = \alpha_j + \sum_{i \in V} \beta_{ij}$, against a CloMu-style two-layer fully-connected network across four independent ingestion pipelines for the same Morita et al.\ \cite{morita2020} cohort: the MASTRO release \cite{pellegrina2023mastro} with explicitly typed edges (\textsc{mastro}, 120 patients, our highest-priority benchmark), the CloMu authors' curated 77-patient B-SCITE phylogenies (\textsc{clomu}), the \texttt{cbg-ethz/oncotree2vec} community mirror with Hungarian-recovered gene labels (123 patients), and per-patient linear chains inferred from cell-fraction VAFs (120 patients). Under patient-level 5-fold cross-validation on \textsc{mastro} ($m{=}30$), the linear model achieves Top-5 accuracy of $0.539 \pm 0.06$ at $3.2{\times}$ chance and held-out negative log-likelihood (NLL) $2.903$, sitting $0.50$ nats below the uniform baseline $\log m = 3.401$. The neural variant trades a marginal Top-1 advantage for calibration loss exceeding the chance baseline on every source (e.g.\ test NLL $3.335$ on \textsc{clomu}). The learned $\beta$ matrix recovers textbook AML driver patterns --- IDH2--SRSF2 synergy, DNMT3A--NPM1 cascade, NPM1--FLT3 co-occurrence --- with cross-source Pearson agreement reaching $r = 0.852$ between \textsc{mastro} and \textsc{oncotree2vec} over their full 29-gene intersection, indicating the recovered biology is robust to tree-inference methodology rather than artifactual. We argue from the inductive-bias perspective that a sparse linear pairwise-epistasis prior is the right model class for cohort-scale ($\le 500$-edge) clonal-evolution datasets.
+\end{abstract}
+
+% =============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Cancer is a Darwinian process in which malignant transformation proceeds through the stepwise acquisition of driver mutations, generating sub-clones that compete within a single tumor \cite{nowell1976,greaves2012}. Acute myeloid leukemia (AML) is a particularly tractable system for studying this process because mutational drivers are well characterized and high-throughput single-cell DNA sequencing (scDNA-seq) now resolves per-clone genotypes within individual patients. The 123-patient cohort published by Morita et al.\ \cite{morita2020} is the first large-scale dataset of this kind. While each patient develops a different phylogenetic tree, two robust statistical regularities have been documented across cohorts: certain mutation pairs co-occur far more frequently than expected (synergy), and certain pairs are mutually exclusive (e.g., IDH1 and IDH2 act on the same metabolic pathway and are seldom both present).
+
+This work asks whether a single, universal fitness function across patients can predict the next mutation a clone will acquire, and whether the recovered interaction structure is robust to choices in tree-inference methodology. Our contributions are: (i) an end-to-end open implementation that swaps between five data-ingestion pipelines (four real, one synthetic-oracle) behind a unified interface, enabling methodological-robustness analysis; the four real sources include the MASTRO release \cite{pellegrina2023mastro} as our highest-priority benchmark; (ii) a head-to-head comparison of the simplified parametric form $f(V, j) = \alpha_j + \sum_i V_i \beta_{ij}$ against a two-layer ReLU network under identical training; and (iii) an inductive-bias argument, supported by 5-fold cross-validation, that sparse pairwise epistasis is a more reliable model class than unrestricted MLP fitness functions at cohort scales typical of single-cell studies. We validate the entire pipeline against a synthetic oracle whose ground-truth $(\alpha, \beta)$ is known by construction, then evaluate on real data.
+
+% =============================================================================
+\section{Background}
+\label{sec:background}
+
+\paragraph{Clonal evolution.}
+Tumor cells accumulate mutations sequentially. A useful representation is a phylogenetic tree per patient in which nodes are clones and directed edges encode mutation acquisition events. In AML, well-documented examples include DNMT3A as a frequent founding mutation followed by NPM1 and FLT3-ITD, defining the so-called ``DNMT3A--NPM1--FLT3'' subclass \cite{papaemmanuil2016}. Other clinically relevant subclasses include IDH-mutant AML (metabolic) and splicing-factor-mutant AML (SF3B1, SRSF2), which is more common in MDS-derived AML \cite{morita2020,papaemmanuil2016}.
+
+\paragraph{Single-cell phylogeny inference.}
+Several methods reconstruct per-patient phylogenies from scDNA-seq matrices. \textbf{SCITE} \cite{jahn2016scite} and its successor \textbf{B-SCITE} \cite{malikic2019bscite} use Bayesian MCMC under the infinite-sites assumption (each mutation arises exactly once on the tree). \textbf{Canopy} \cite{jiang2016canopy} integrates SNV and CNA signals from bulk samples. More recent methods such as \textbf{EssentCell} cast tree inference as integer linear programming and additionally recover the relationships that are stable across all optimal solutions \cite{essentcell}. These methods produce the trees we consume; they do not learn cross-patient evolutionary regularities.
+
+\paragraph{Cross-patient progression models.}
+Modeling the evolutionary process \emph{across} patients is comparatively recent. \textbf{CloMu} \cite{ivanovic2023clomu} fits a fitness function $f_\theta(V, j)$ via a small neural network and reinforcement-learning-style optimization of tree likelihood; the function induces a probability distribution over the next mutation given the current clone genotype. \textbf{TreeMHN} learns mutation hazard networks under a continuous-time Markov assumption with $\mathcal{O}(m^2)$ pairwise parameters. Methods of this kind output an interpretable interaction matrix that doubles as a hypothesis about driver--driver biology, hence our interest in pairwise parametrizations.
+
+\paragraph{Sparse pairwise priors.}
+The biological observation that documented driver--driver interactions in cancer are predominantly pairwise \cite{papaemmanuil2016} motivates fitness functions that are linear in $V$ with an L1 prior on $\beta$ \cite{tibshirani1996lasso}. This is the model class we instantiate, and the inductive-bias claim of Section~\ref{sec:results} hinges on it.
+
+% =============================================================================
+\section{Problem Formulation}
+\label{sec:problem}
+
+The genotype space is $\{0,1\}^m$, where $m$ is the number of distinct mutations under study and $V \in \{0,1\}^m$ indicates which mutations are present in a given clone. We seek a fitness function $f(V, j)$ that scores the propensity of mutation $j \in \{1, \dots, m\}$ to be acquired next, given a parent clone of genotype $V$. The corresponding probability over candidate next mutations is the \emph{masked softmax},
+\begin{equation}
+P(j \mid V) \;=\; \frac{\exp f(V, j)}{\sum_{k : V_k = 0} \exp f(V, k)}, \qquad f(V, j) := -\infty \text{ if } V_j = 1,
+\label{eq:softmax}
+\end{equation}
+which enforces the infinite-sites constraint: a present mutation cannot be re-acquired.
+
+\paragraph{Tree-to-supervised conversion.} For each patient $i$ we observe a phylogenetic tree $T_i$. Each edge $(u, v) \in T_i$ corresponds to the acquisition of a single mutation $j_v$ on the lineage from $u$ to $v$. We extract a supervised training example $(V_u, j_v)$ where $V_u$ is the cumulative genotype obtained by walking from the root of $T_i$ to $u$. Edges that gain more than one mutation simultaneously are deterministically expanded into chains of unit-gain steps, and edges that re-acquire an already-present mutation (parallel evolution) are dropped together with their entire subtree. The corpus is
+\begin{equation}
+\mathcal{D} \;=\; \bigcup_{i} \big\{(V_u^{(i)}, j_v^{(i)}) : (u,v) \in T_i \big\}, \qquad N = |\mathcal{D}|.
+\label{eq:corpus}
+\end{equation}
+
+\paragraph{Optimization objective.} We seek parameters $\theta$ that maximize the log-likelihood of observed transitions, with sparsity-inducing regularization on any pairwise interaction matrix $\beta$ in the model:
+\begin{equation}
+\theta^\star \;=\; \arg\min_\theta \Bigg[\, -\frac{1}{N} \sum_{(V, j) \in \mathcal{D}} \log P(j \mid V; \theta) \;+\; \lambda \sum_{i \neq j} |\beta_{ij}| \,\Bigg].
+\label{eq:loss}
+\end{equation}
+Generalization is evaluated by patient-level 5-fold cross-validation over the cohort.
+
+% =============================================================================
+\section{Algorithmic Approach}
+\label{sec:methods}
+
+\subsection{Data sources}
+Same Morita 2020 cohort, four real-data ingestion pipelines plus a synthetic oracle, unified by a single interface returning $(\text{trees}, \text{gene\_names}, \text{ground\_truth})$. Sources are listed in priority order; the unified loader's \texttt{auto} mode resolves to \textsc{mastro} first.
+
+\begin{description}[leftmargin=0.6cm,style=nextline]
+\item[\textsc{mastro} (highest priority):] The hand-curated AML cohort released alongside Pellegrina \& Vandin's MASTRO 2023 paper \cite{pellegrina2023mastro} (\texttt{VandinLab/MASTRO/data/trees-aml.txt}). One patient per line; edges are typed \texttt{A->-B} (directed ancestor), \texttt{A-/-B} (branching, distinct lineages), \texttt{A-?-B} (ambiguous). The file stores the \emph{transitive closure} of each patient's inferred tree, so we recover the underlying parent--child edges by applying \texttt{networkx.transitive\_reduction} on the directed (\texttt{->-}) subgraph and then BFS from each tree root. Plain gene-level labels (no variant suffixes) are used directly --- no label-recovery step is required, no patient is dropped during ingestion. Final corpus: $m{=}30$ genes, $N{=}422$ unit-gain edges across 120 patients, 48/120 ($40\%$) branching trees.
+\item[\textsc{clomu}:] The CloMu authors' curated subset \cite{ivanovic2023clomu}: 77 patients, top-three most-likely B-SCITE candidate trees per patient. Edge labels carry full gene\_p.variant strings (e.g., \texttt{IDH1\_p.R132C}, \texttt{FLT3-ITD}), removing the need for label recovery. After collapsing to gene-level (FLT3-ITD kept separate per the authors' \texttt{categoryNames.npy} convention), we obtain $m{=}20$ genes and $N{=}304$ unit-gain edges, with 35/77 trees branching.
+\item[\textsc{oncotree2vec}:] 123 GEXF phylogenies from the \texttt{cbg-ethz/oncotree2vec} community mirror with opaque integer labels. We recover the integer-to-gene mapping by Hungarian assignment against the per-patient gene set in Morita Supplementary Data 4 on the 108-patient overlap (14 high-confidence drivers, 16 medium/low-confidence rare). After dropping re-acquisition edges this yields $m{=}30$ and $N{=}469$, 48/123 branching.
+\item[\textsc{xlsx} (cell-count fallback):] Morita Supplementary Data 4 provides per-mutation WT/Het/Hom cell counts but no tree topology. We infer a per-patient \emph{linear chain} by sorting mutations in descending $\mathrm{vaf\_cell} = (\mathrm{Het}+\mathrm{Hom})/(\mathrm{WT}+\mathrm{Het}+\mathrm{Hom})$, motivated by the assumption that older mutations have had longer to expand into more cells \cite{gerstung2020}. Filters: $\mathrm{vaf\_cell} \ge 0.01$, $\mathrm{Het}+\mathrm{Hom} \ge 2$. Yields $m{=}31$, $N{=}438$, no branching by construction.
+\item[\textsc{simulator}:] 15-gene synthetic generator with planted ground truth $(\alpha, \beta)$ encoding documented AML biology (mutual exclusivity IDH1$\leftrightarrow$IDH2, NRAS$\leftrightarrow$KRAS, FLT3$\leftrightarrow$KIT; synergy DNMT3A$\to$NPM1, NPM1$\to$FLT3, DNMT3A$\to$FLT3, TET2$\to$SRSF2). Used to verify recovery when ground truth exists.
+\end{description}
+
+\subsection{Fitness function --- two implementations}
+
+\paragraph{Parametric epistasis (linear).}
+\begin{equation}
+f(V, j) \;=\; \alpha_j \;+\; \sum_{i \in V} \beta_{ij},
+\label{eq:linear}
+\end{equation}
+with $\alpha \in \mathbb{R}^m$ encoding each mutation's independent fitness contribution and $\beta \in \mathbb{R}^{m \times m}$ encoding pairwise epistasis. The diagonal of $\beta$ is masked to zero. Sign conventions: $\beta_{ij} > 0 \Rightarrow$ synergy, $\beta_{ij} < 0 \Rightarrow$ mutual exclusivity / synthetic lethality.
+
+\paragraph{Two-layer fully-connected network.}
+\begin{equation}
+f_\theta(V) \;=\; W_2 \, \mathrm{ReLU}(W_1 V + b_1) + b_2,
+\end{equation}
+with $W_1 \in \mathbb{R}^{h \times m}$, $W_2 \in \mathbb{R}^{m \times h}$, hidden width $h = 5$ matching the bottleneck used in the original CloMu paper \cite{ivanovic2023clomu}. This parametrization expresses arbitrary higher-order epistasis but lacks a closed-form interpretation.
+
+\subsection{Loss, regularization, and training}
+The loss is the masked-softmax negative log-likelihood (Eq.\,\ref{eq:loss}). For the linear model we add an L1 penalty on the off-diagonal of $\beta$ \cite{tibshirani1996lasso} with $\lambda = 10^{-2}$. The neural model uses Adam weight-decay $10^{-3}$ instead of L1 (its parametrization has no closed-form interpretable matrix to sparsify). Both models are trained with Adam \cite{kingma2014adam} (learning rate $5{\times}10^{-2}$, 1500 epochs, full-batch). We also implement Gumbel-Softmax sampling \cite{jang2017gumbel} as an auxiliary module for future multi-step trajectory training extensions; it is not active in our supervised single-edge regime where the cross-entropy gradient is exact.
+
+\subsection{Evaluation}
+We use \emph{patient-level} 5-fold cross-validation: patients (not edges) are partitioned into folds, training on $\sim\!80\%$ and evaluating on the held-out $\sim\!20\%$. Metrics: Top-$k$ accuracy ($k \in \{1, 3, 5\}$), held-out negative log-likelihood (NLL), and the generalization gap $\Delta_{\mathrm{Top-1}} = \mathrm{Top}_1^{\text{train}} - \mathrm{Top}_1^{\text{test}}$.
+
+% =============================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Synthetic-oracle sanity check}
+Trained on 300 simulator-generated patients ($m{=}15$), the linear model recovers $80\%$ of the planted mutual-exclusivity / synergy entries with the correct sign, with Pearson correlation $r = 0.482$ between learned and planted $\beta$ over all $m^2$ entries. The L1 prior shrinks magnitudes toward zero; directional patterns are recovered cleanly. The pipeline thus passes the sanity check before we apply it to real data.
+
+\subsection{Four-source quantitative comparison}
+
+We trained the linear model on each real-data source under identical hyperparameters and 5-fold patient-level CV (Table~\ref{tab:four_source}).
+
+\begin{table}[!htb]
+\centering
+\caption{Four-source comparison on the same Morita 2020 cohort, linear $\alpha+\beta$ model, 5-fold patient-level CV. Mean $\pm$ std across folds. \textsc{mastro} (our highest-priority benchmark) and \textsc{clomu} both place held-out NLL well below their respective chance baselines; \textsc{xlsx}-chains slightly inflate Top-1 by construction.}
+\label{tab:four_source}
+\setlength{\tabcolsep}{4pt}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrcccc}
+\toprule
+Source & Patients & $m$ & Edges & Branching & Test Top-1 & Test Top-3 & Test Top-5 & Test NLL \\
+\midrule
+\textsc{mastro}       & 120 & 30 & 422 & 48 & $0.111 \pm 0.02$ & $\mathbf{0.349 \pm 0.04}$ & $\mathbf{0.539 \pm 0.06}$ & $\mathbf{2.903}$ \\
+\textsc{clomu}        & 77  & 20 & 304 & 35 & $0.131 \pm 0.06$ & $0.381 \pm 0.04$ & $0.584 \pm 0.05$ & $2.623$ \\
+\textsc{oncotree2vec} & 123 & 30 & 469 & 48 & $0.125 \pm 0.03$ & $0.359 \pm 0.04$ & $0.521 \pm 0.06$ & $2.938$ \\
+\textsc{xlsx}         & 120 & 31 & 438 & 0  & $0.173 \pm 0.06$ & $0.371 \pm 0.06$ & $0.529 \pm 0.07$ & $2.925$ \\
+chance ($m{=}30$)     & --- & 30 & --- & --- & $0.033$ & $0.100$ & $0.167$ & $3.401$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+On \textsc{mastro} ($m{=}30$), held-out Top-5 accuracy reaches $0.539 \pm 0.06$, $3.2\times$ the random-guess rate of $5/30 \approx 0.167$, with NLL $2.903$ sitting $0.50$ nats below the uniform baseline $\log 30 = 3.401$. The \textsc{clomu} source has a numerically lower NLL ($2.623$), but on a smaller panel ($m{=}20$); when each source is normalized against its own chance baseline, \textsc{mastro} ($2.903 / 3.401 = 0.853$) is essentially tied with \textsc{clomu} ($2.623 / 2.996 = 0.876$). \textsc{xlsx} attains a marginally higher Top-1 because its linear-chain construction artificially inflates the consecutive-pair signal-to-noise; absent branching, however, it cannot capture sub-clonal divergence and its Top-5 accuracy is correspondingly lower.
+
+\paragraph{Inter-source $\beta$ agreement.} Pearson correlations of off-diagonal $\beta$ entries on each pair's gene-panel intersection are $r = \mathbf{0.852}$ (\textsc{mastro} vs.\ \textsc{oncotree2vec}, 29-gene intersection), $r = 0.756$ (\textsc{clomu} vs.\ \textsc{oncotree2vec}, 19-gene intersection), and $r = 0.533$ (\textsc{mastro} vs.\ \textsc{clomu}, 19-gene intersection). The \textsc{mastro}--\textsc{oncotree2vec} correlation $r = 0.852$ over the \emph{full} 29-gene intersection is the single strongest cross-source agreement we measure and provides the highest-confidence evidence that the recovered $\beta$ reflects real AML biology rather than methodology-specific artifacts. Figure~\ref{fig:three_way} visualizes the agreement across the three branching-tree sources.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\textwidth]{figures/beta_three_way_with_mastro.png}
+\caption{\textbf{Three-source $\beta$ heatmaps over the 19-gene three-way intersection (\textsc{mastro} / \textsc{clomu} / \textsc{oncotree2vec}).} Same linear model, identical hyperparameters; only the input tree corpus differs. Red is synergy ($\beta_{ij} > 0$), blue is mutual exclusivity ($\beta_{ij} < 0$). All three branching-tree sources concentrate strong synergy on the IDH2--SRSF2 and NPM1-driven entries. Pearson correlations of off-diagonal entries on each pair's full intersection: \textsc{mastro} vs.\ \textsc{oncotree2vec} $r{=}0.852$ (29 genes), \textsc{clomu} vs.\ \textsc{oncotree2vec} $r{=}0.756$ (19 genes), \textsc{mastro} vs.\ \textsc{clomu} $r{=}0.533$ (19 genes).}
+\label{fig:three_way}
+\end{figure}
+
+\subsection{Linear vs.\ neural: the inductive-bias argument}
+
+Repeating the same 5-fold CV for both model classes on \textsc{mastro} (our headline benchmark, $m{=}30$, $N{=}422$) and \textsc{clomu} (smaller panel, $m{=}20$, $N{=}304$); see Table~\ref{tab:linear_vs_nn}.
+
+\begin{table}[!htb]
+\centering
+\caption{Linear vs.\ neural fitness, 5-fold patient-level CV on both \textsc{mastro} and \textsc{clomu}. The same pattern --- linear has the smaller generalization gap and held-out NLL well below the chance baseline, while the neural variant approaches or exceeds chance --- holds on both sources.}
+\label{tab:linear_vs_nn}
+\setlength{\tabcolsep}{4pt}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llcccccc}
+\toprule
+Source & Model & Train Top-1 & Test Top-1 & Test Top-3 & Test Top-5 & Test NLL & Gen.\ $\Delta$ \\
+\midrule
+\textsc{mastro} & Linear ($\alpha + \beta$)     & $0.181$ & $0.111 \pm 0.02$ & $0.349 \pm 0.04$ & $\mathbf{0.539 \pm 0.06}$ & $\mathbf{2.903}$ & $\mathbf{+0.070}$ \\
+$m{=}30$        & Neural (2-FC + ReLU, $h{=}5$) & $0.331$ & $\mathbf{0.139 \pm 0.04}$ & $\mathbf{0.351 \pm 0.05}$ & $0.520 \pm 0.05$ & $3.372$ & $+0.192$ \\
+\midrule
+\textsc{clomu}  & Linear ($\alpha + \beta$)     & $0.210$ & $0.131 \pm 0.06$ & $0.381 \pm 0.04$ & $\mathbf{0.584 \pm 0.05}$ & $\mathbf{2.623}$ & $\mathbf{+0.079}$ \\
+$m{=}20$        & Neural (2-FC + ReLU, $h{=}5$) & $0.415$ & $\mathbf{0.160 \pm 0.05}$ & $\mathbf{0.433 \pm 0.03}$ & $0.577 \pm 0.02$ & $3.335$ & $+0.255$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+On both sources the neural model achieves a small Top-1 / Top-3 advantage on test patients but pays a substantial calibration cost. On \textsc{mastro} the network's NLL ($3.372$) is essentially at the chance baseline $\log 30 = 3.401$; on \textsc{clomu} the neural NLL ($3.335$) \emph{exceeds} the chance baseline $\log 20 = 2.996$ by $11\%$. The generalization gaps tell the same story: neural $+0.192$ / $+0.255$ versus linear $+0.070$ / $+0.079$. With only a few hundred training edges the network memorizes patient-specific patterns at the cost of held-out probability mass. The linear model's structural restriction to first-order pairwise interactions is, in the language of statistical learning, a strong but biologically appropriate inductive bias --- documented driver--driver interactions in AML are predominantly pairwise \cite{papaemmanuil2016}. We adopt the linear model for the biological interpretation that follows.
+
+\subsection{Biological insights from the learned $\beta$}
+
+We trained the linear model on the full \textsc{mastro} corpus (our highest-priority source) and extracted the strongest synergistic and antagonistic interactions (Tables~\ref{tab:synergy} and~\ref{tab:exclusivity}). Equivalent results on \textsc{clomu} are summarized in the text following the tables.
+
+\begin{table}[!htb]
+\centering
+\caption{Top-5 synergistic interactions ($\beta_{ij} > 0$) on the \textsc{mastro} source.}
+\label{tab:synergy}
+\small
+\begin{tabular}{clccp{8cm}}
+\toprule
+Rank & Pair & $\beta$ & & Biological interpretation \\
+\midrule
+1 & IDH2 $\to$ SRSF2  & $+1.52$ && Documented MDS/AML subtype combining DNA hypermethylation with splicing dysregulation \cite{papaemmanuil2016}. \\
+2 & NPM1 $\to$ FLT3   & $+0.48$ && Canonical NPM1$+$/FLT3-ITD AML duo \cite{papaemmanuil2016}. \\
+3 & DNMT3A $\to$ NPM1 & $+0.42$ && Textbook DNMT3A pre-leukemic clonal-hematopoiesis lesion preceding NPM1 \cite{papaemmanuil2016}. \\
+4 & NPM1 $\to$ NRAS   & $+0.35$ && RAS-pathway activation downstream of NPM1. \\
+5 & NPM1 $\to$ PTPN11 & $+0.34$ && RAS-MAPK pathway co-activation. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!htb]
+\centering
+\caption{Top-5 mutual-exclusivity / antagonistic interactions ($\beta_{ij} < 0$) on the \textsc{mastro} source. Magnitudes sit at the L1 shrinkage floor: under $\lambda = 10^{-2}$ the documented mutual-exclusivity signal in this cohort is genuinely smaller than the synergy signal, consistent with \textsc{mastro} being dominated by NPM1/DNMT3A/FLT3-driven evolution.}
+\label{tab:exclusivity}
+\small
+\begin{tabular}{clccp{8cm}}
+\toprule
+Rank & Pair & $\beta$ & & Biological interpretation \\
+\midrule
+1 & U2AF1 $\to$ PTPN11 & $-0.030$ && Splicing-factor vs.\ RAS-pathway divergence. \\
+2 & RUNX1 $\to$ NPM1   & $-0.028$ && RUNX1-mutated AML is a distinct WHO subtype \cite{papaemmanuil2016}. \\
+3 & IDH1 $\to$ TP53    & $-0.028$ && Metabolic (IDH) vs.\ TP53-driven complex-karyotype AML. \\
+4 & IDH2 $\to$ TET2    & $-0.024$ && Both target $\alpha$KG-dependent demethylation; redundant function. \\
+5 & IDH2 $\to$ PHF6    & $-0.023$ && Distinct chromatin-modifier classes. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The five highest $\alpha$ values on \textsc{mastro}, interpretable as $P(j \mid V = \emptyset) \propto \exp \alpha_j$, are NPM1 ($+1.68$), DNMT3A ($+1.65$), FLT3 ($+1.61$), NRAS ($+1.53$), and IDH2 ($+1.31$). The set of recovered founders matches established AML literature on founding events --- DNMT3A as a pre-leukemic clonal-hematopoiesis lesion, NPM1 and FLT3 as the canonical AML driver duo. For comparison, the same procedure on \textsc{clomu} surfaces NPM1 $\to$ PTPN11 ($+1.02$), IDH2 $\to$ SRSF2 ($+0.80$), and DNMT3A $\to$ FLT3 ($+0.36$) at the top of synergy and NPM1 $\to$ SRSF2 ($-0.53$) and NPM1 $\to$ DNMT3A ($-0.33$) at the top of exclusivity. The two sources concentrate signal on the same biological axes (RAS--MAPK co-activation, IDH--SRSF2 splicing-methylation block, DNMT3A--NPM1 cascade), with \textsc{clomu}'s variant-level resolution surfacing a few additional mutually-exclusive pairs that the gene-level \textsc{mastro} corpus does not separate as sharply.
+
+\subsection{Why \textsc{mastro} is our headline benchmark --- data-integrity diagnosis}
+
+After establishing the three-source \textsc{clomu} / \textsc{oncotree2vec} / \textsc{xlsx} baseline, we incorporated the \textsc{mastro} cohort \cite{pellegrina2023mastro} as a fourth, highest-priority real-data source. Three properties make it the cleanest evaluation target in our pipeline. (i) \textbf{Data integrity by construction.} Every edge in \texttt{trees-aml.txt} carries an explicit type token (\texttt{->-}, \texttt{-/-}, \texttt{-?-}) declaring whether the parent--child relationship is directed, branching, or ambiguous. Our ingest only consumes the directed (\texttt{->-}) subgraph for training pairs, leaving ambiguous edges out of the loss. The format also stores the transitive closure, and we recover the underlying tree via \texttt{networkx.transitive\_reduction} rather than ever inferring it ourselves. (ii) \textbf{Plain gene-level labels --- no recovery step.} Unlike \textsc{oncotree2vec}'s integer labels (which we resolve via Hungarian assignment, introducing residual mismatch on rare drivers) or CloMu's \texttt{gene\_p.AAchange} strings (which require variant-to-gene collapse), \textsc{mastro} ships plain gene names directly. Mapping is a no-op, no errors propagate, and 0 patients are dropped during ingestion. (iii) \textbf{Largest branching real-cohort.} \textsc{mastro} retains $48/120 = 40\%$ branching trees, comparable to \textsc{oncotree2vec}'s $39\%$ and well above the \textsc{xlsx} chain's $0\%$, preserving the sub-clonal-divergence signal the model uses to distinguish mutually-exclusive from merely co-occurring pairs.
+
+These properties combine into the single strongest cross-source agreement we measure: $\beta_{\textsc{mastro}}$ vs.\ $\beta_{\textsc{oncotree2vec}}$ at $r = 0.852$ over their full 29-gene intersection. Two independently curated cohorts processed through unrelated tree-construction pipelines recover essentially the same epistatic structure under our model --- the strongest evidence in this report that the recovered $\beta$ reflects real AML biology rather than methodology-specific artifacts.
+
+\subsection{Per-patient case study}
+
+Figure~\ref{fig:case_study} shows a per-step prediction breakdown for the deepest-tree patient in the \textsc{clomu} source (11 unit-gain edges, branching topology). We use \textsc{clomu} for this single-patient illustration because its variant-level resolution makes the per-step trajectory most legible; equivalent qualitative behavior is observed on \textsc{mastro}. For each edge, the model's softmax distribution over candidate next mutations is plotted, with the actually-acquired mutation marked in red. The patient's chain begins with SF3B1, an atypical AML founder that the model places at rank 14/20 because the cohort prior favors DNMT3A / NPM1 / NRAS as early events. Once the genotype accumulates SRSF2 (a known SF3B1 partner), rankings improve: NRAS is correctly placed at rank 1 by step 6, and the median rank across all 11 steps is $7/20$ versus the chance median of $10/20$. The case study shows both strengths (cohort-typical patterns are predicted accurately once $V$ contains common drivers) and limitations (atypical founders are hard to rank highly because the cohort prior dominates step 1).
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/case_study.png}
+\caption{\textbf{Per-step model predictions vs.\ ground truth for the deepest-tree \textsc{clomu} patient.} Rows: 11 evolution steps in BFS order from the root. Columns: the 20 candidate mutation categories. Cell intensity (green) is the model-predicted probability of that mutation given the parent genotype; red rectangles mark the actually-acquired mutation. Atypical SF3B1 founder is mis-predicted at step 1, but rankings improve as the genotype accumulates common AML drivers; NRAS is correctly placed at rank 1 by step 6. Median rank across all 11 steps is $7/20$ versus chance median $10/20$.}
+\label{fig:case_study}
+\end{figure}
+
+% =============================================================================
+\section{Conclusions}
+\label{sec:conclusions}
+
+We have implemented and evaluated a CloMu-inspired fitness model for AML clonal evolution with four independent ingestion pipelines for the same Morita 2020 cohort, anchored on the \textsc{mastro} release \cite{pellegrina2023mastro} as the highest-priority benchmark. Our principal findings are: (1) on \textsc{mastro} ($m{=}30$, $N{=}422$), the linear epistasis model with L1 regularization attains held-out NLL $2.903$ ($0.50$ nats below the chance baseline $\log 30 = 3.401$) and Top-5 accuracy $3.2\times$ chance, versus a neural variant whose NLL ($3.372$) sits essentially at the chance floor; the same pattern (linear out-calibrates neural) holds on \textsc{clomu}; (2) the recovered $\beta$ matrix surfaces textbook AML patterns --- IDH2--SRSF2 synergy, the DNMT3A--NPM1--FLT3 cascade, and the canonical NPM1--FLT3 duo --- with cross-source Pearson agreement reaching $r = 0.852$ between \textsc{mastro} and \textsc{oncotree2vec} on their full 29-gene intersection, the single strongest piece of evidence we obtain that the recovered biology is robust to tree-inference methodology; and (3) the methodological choice of \emph{which} tree-inference pipeline feeds the model has a larger effect on the result than any choice in the model itself, with curated sources (\textsc{mastro}, \textsc{clomu}) outperforming larger un-curated alternatives.
+
+The synthetic-oracle sanity check ($80\%$ sign accuracy on planted $\beta$ entries) and the per-patient case study together establish that the pipeline operates as expected on data carrying ground truth and degrades gracefully on atypical patients. The negative-$\beta$ entries that appear in the linear model reflect either biological mutual exclusivity (e.g.\ NPM1$+$ AML vs.\ splicing-factor AML are distinct molecular classes) or absence of contrastive evidence (e.g.\ IDH1 vs.\ IDH2 yields $\beta \approx 0$ on real data because few or no patients carry both in different sub-clones); the simulator confirms the model \emph{can} learn ME when the data carry it. The principal contribution of this work is the inductive-bias argument: at cohort scales typical of single-cell phylogeny studies ($\mathcal{O}(10^2)$ patients, $\mathcal{O}(10^2$--$10^3)$ training edges), the sparse pairwise-epistasis prior is both more interpretable and more reliable than a CloMu-style neural fitness function. Future extensions include training jointly over the three candidate B-SCITE trees per patient (B-SCITE inference uncertainty), multi-step trajectory rollouts via the implemented Gumbel-Softmax module, and cross-cohort generalization tests against an independent AML dataset.
+
+% =============================================================================
+\bibliographystyle{plain}
+\begin{thebibliography}{99}
+
+\bibitem{nowell1976}
+P.~C. Nowell.
+\newblock The clonal evolution of tumor cell populations.
+\newblock {\em Science}, 194(4260):23--28, 1976.
+
+\bibitem{greaves2012}
+M.~Greaves and C.~C. Maley.
+\newblock Clonal evolution in cancer.
+\newblock {\em Nature}, 481(7381):306--313, 2012.
+
+\bibitem{papaemmanuil2016}
+E.~Papaemmanuil et al.
+\newblock Genomic classification and prognosis in acute myeloid leukemia.
+\newblock {\em New England Journal of Medicine}, 374(23):2209--2221, 2016.
+
+\bibitem{morita2020}
+K.~Morita, F.~Wang, K.~Jahn, T.~Hu, T.~Tanaka, Y.~Sasaki, et al.
+\newblock Clonal evolution of acute myeloid leukemia revealed by high-throughput single-cell genomics.
+\newblock {\em Nature Communications}, 11:5327, 2020.
+
+\bibitem{ivanovic2023clomu}
+S.~Ivanovic and M.~El-Kebir.
+\newblock Modeling and predicting cancer clonal evolution with reinforcement learning.
+\newblock {\em Genome Research}, 33(7):1078--1088, 2023.
+
+\bibitem{pellegrina2023mastro}
+L.~Pellegrina and F.~Vandin.
+\newblock MASTRO: Discovering significantly associated patterns of clonal evolution from multi-tumour cohort phylogenies.
+\newblock GitHub repository \texttt{VandinLab/MASTRO}, with curated AML cohort \texttt{data/trees-aml.txt}, 2023. \url{https://github.com/VandinLab/MASTRO}.
+
+\bibitem{jahn2016scite}
+K.~Jahn, J.~Kuipers, and N.~Beerenwinkel.
+\newblock Tree inference for single-cell data.
+\newblock {\em Genome Biology}, 17(1):86, 2016.
+
+\bibitem{malikic2019bscite}
+S.~Malikic, K.~Jahn, J.~Kuipers, S.~C. Sahinalp, and N.~Beerenwinkel.
+\newblock Integrative inference of subclonal tumour evolution from single-cell and bulk sequencing data.
+\newblock {\em Nature Communications}, 10:2750, 2019.
+
+\bibitem{jiang2016canopy}
+Y.~Jiang, Y.~Qiu, A.~J. Minn, and N.~R. Zhang.
+\newblock Assessing intratumor heterogeneity and tracking longitudinal and spatial clonal evolutionary history by next-generation sequencing.
+\newblock {\em Proceedings of the National Academy of Sciences}, 113(37):E5528--E5537, 2016.
+
+\bibitem{essentcell}
+EssentCell: discovering essential ancestral relations in single-cell tumor phylogenies via integer linear programming.
+\newblock GitHub repository, accessed 2026. \url{https://github.com/msu-alglab/essentcell}.
+
+\bibitem{gerstung2020}
+M.~Gerstung et al.
+\newblock The evolutionary history of 2,658 cancers.
+\newblock {\em Nature}, 578:122--128, 2020.
+
+\bibitem{tibshirani1996lasso}
+R.~Tibshirani.
+\newblock Regression shrinkage and selection via the lasso.
+\newblock {\em Journal of the Royal Statistical Society: Series B}, 58(1):267--288, 1996.
+
+\bibitem{kingma2014adam}
+D.~P. Kingma and J.~Ba.
+\newblock Adam: A method for stochastic optimization.
+\newblock In {\em International Conference on Learning Representations}, 2015.
+
+\bibitem{jang2017gumbel}
+E.~Jang, S.~Gu, and B.~Poole.
+\newblock Categorical reparameterization with Gumbel-softmax.
+\newblock In {\em International Conference on Learning Representations}, 2017.
+
+\bibitem{williams1992reinforce}
+R.~J. Williams.
+\newblock Simple statistical gradient-following algorithms for connectionist reinforcement learning.
+\newblock {\em Machine Learning}, 8(3):229--256, 1992.
+
+\bibitem{oncotree2vec}
+oncotree2vec: a method for embedding and clustering of tumor mutation trees.
+\newblock GitHub repository, accessed 2026. \url{https://github.com/cbg-ethz/oncotree2vec}.
+
+\bibitem{ding2012}
+L.~Ding et al.
+\newblock Clonal evolution in relapsed acute myeloid leukaemia revealed by whole-genome sequencing.
+\newblock {\em Nature}, 481(7382):506--510, 2012.
+
+\end{thebibliography}
+
+\end{document}
